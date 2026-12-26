@@ -31,15 +31,78 @@ VARIABLE_OK = ("Subscriptions", "Utilities", "Fees & Interest", "Other", "")
 
 
 def cadence_of(gaps: list[int]) -> tuple | None:
-    """The billing cycle that fits the recent gaps between charges, if any does. One stray charge (a top-up,
-    a one-off purchase from the same merchant) is tolerated: 2 of the last 3 gaps and the median must fit."""
+    """The billing cycle that fits the most recent gaps between charges (the last three), if any does."""
     recent = gaps[-3:]
-    median = sorted(gaps)[len(gaps) // 2]
     for c in CADENCES:
-        fits = sum(c[1] <= g <= c[2] for g in recent)
-        if fits == len(recent) or (len(recent) == 3 and fits == 2 and c[1] <= median <= c[2]):
+        if all(c[1] <= g <= c[2] for g in recent):
             return c
     return None
+
+
+def _cycle(ts: list[Txn]) -> tuple[tuple | None, list[Txn]]:
+    """(billing cycle, the charges on it). One stray charge (a top-up, an extra purchase from the same merchant)
+    is tolerated: if the series only fits with exactly one recent charge left out, that charge is set aside."""
+    def gaps(xs):
+        return [(b.date - a.date).days for a, b in zip(xs, xs[1:])]
+    cyc = cadence_of(gaps(ts)) if len(ts) > 1 else None
+    if cyc or len(ts) < 4:
+        return cyc, ts
+    for i in range(len(ts) - 1, max(len(ts) - 5, 0), -1):
+        rest = ts[:i] + ts[i + 1:]
+        if (cyc := cadence_of(gaps(rest))):
+            return cyc, rest
+    return None, ts
+
+
+def _price_clusters(ts: list[Txn], spread: float = 0.15) -> list[list[Txn]]:
+    """Charges grouped by price: each group holds amounts within `spread` of its smallest. Dates stay sorted."""
+    clusters: list[list[Txn]] = []
+    for t in sorted(ts, key=lambda t: t.amount):
+        if clusters and t.amount <= clusters[-1][0].amount * (1 + spread):
+            clusters[-1].append(t)
+        else:
+            clusters.append([t])
+    return [sorted(c, key=lambda t: t.date) for c in clusters if len(c) >= 3]
+
+
+def _recurring_item(key: str, ts: list[Txn], latest: date) -> dict | None:
+    """The subscription these charges form, or None if they don't repeat on a billing cycle."""
+    cyc, ts = _cycle(ts)
+    if not cyc or len(ts) < cyc[4]:
+        return None
+    gaps = [(b.date - a.date).days for a, b in zip(ts, ts[1:])]
+    name, lo, hi, per_year, _ = cyc
+    amounts = [round(t.amount, 2) for t in ts]
+    cur = amounts[-1]
+    recent = amounts[-3:]
+    variable = max(recent) > min(recent) * 1.15 + 0.5  # usage-based (cloud, utilities-like)
+    if variable and ts[-1].category not in VARIABLE_OK:
+        return None
+    # A price change = a stable old price (2+ charges) followed by a stable new price (2+ charges).
+    prev, changed_on = None, None
+    if not variable:
+        for i in range(2, len(amounts) - 1):
+            if (amounts[i] == amounts[i + 1] == cur and amounts[i - 1] == amounts[i - 2] != cur
+                    and all(a == cur for a in amounts[i:])):
+                prev, changed_on = amounts[i - 1], ts[i].date
+                break
+    typical = round(sum(recent) / len(recent), 2) if variable else cur
+    step = round(sum(gaps[-3:]) / len(gaps[-3:]))
+    history, last_amt = [], None
+    for t in ts:  # each distinct price and when it started
+        if round(t.amount, 2) != last_amt:
+            history.append({"amount": round(t.amount, 2), "since": t.date.isoformat()})
+            last_amt = round(t.amount, 2)
+    return {
+        "key": key, "cadence": name, "cadence_days": step, "per_year": per_year, "variable": variable,
+        "history": history[-6:], "next_expected": (ts[-1].date + timedelta(days=step)).isoformat(),
+        "merchant": ts[-1].merchant or key.title(), "category": ts[-1].category, "amount": typical,
+        "previous_amount": round(prev, 2) if prev is not None else None,
+        "price_changed_on": changed_on.isoformat() if changed_on else None,
+        "annual_cost": round(typical * per_year, 2), "charges": len(ts), "last_charged": ts[-1].date.isoformat(),
+        "first_charged": ts[0].date.isoformat(),
+        "active": (latest - ts[-1].date).days <= hi * 1.5 + 5,
+    }
 
 
 def recurring(txns: list[Txn] | None = None) -> list[dict]:
@@ -58,46 +121,21 @@ def recurring(txns: list[Txn] | None = None) -> list[dict]:
         if len(ts) == 1 and ts[0].merchant:
             by_merchant["merchant:" + ts[0].merchant.upper()].append(ts[0])
     groups = list(by_key.items()) + [(k, ts) for k, ts in by_merchant.items() if len(ts) > 1]
-    out = []
     latest = max((t.date for t in txns), default=date.today())
+    out = []
     for key, ts in groups:
         ts.sort(key=lambda t: t.date)
-        gaps = [(b.date - a.date).days for a, b in zip(ts, ts[1:])]
-        cyc = cadence_of(gaps) if gaps else None
-        if not cyc or len(ts) < cyc[4]:
+        found = _recurring_item(key, ts, latest)
+        if found:
+            out.append(found)
             continue
-        name, lo, hi, per_year, _ = cyc
-        amounts = [round(t.amount, 2) for t in ts]
-        cur = amounts[-1]
-        recent = amounts[-3:]
-        variable = max(recent) > min(recent) * 1.15 + 0.5  # usage-based (cloud, utilities-like)
-        if variable and ts[-1].category not in VARIABLE_OK:
-            continue
-        # A price change = a stable old price (2+ charges) followed by a stable new price (2+ charges).
-        prev, changed_on = None, None
-        if not variable:
-            for i in range(2, len(amounts) - 1):
-                if (amounts[i] == amounts[i + 1] == cur and amounts[i - 1] == amounts[i - 2] != cur
-                        and all(a == cur for a in amounts[i:])):
-                    prev, changed_on = amounts[i - 1], ts[i].date
-                    break
-        typical = round(sum(recent) / len(recent), 2) if variable else cur
-        step = round(sum(gaps[-3:]) / len(gaps[-3:]))
-        history, last_amt = [], None
-        for t in ts:  # each distinct price and when it started
-            if round(t.amount, 2) != last_amt:
-                history.append({"amount": round(t.amount, 2), "since": t.date.isoformat()})
-                last_amt = round(t.amount, 2)
-        out.append({
-            "key": key, "cadence": name, "cadence_days": step, "per_year": per_year, "variable": variable,
-            "history": history[-6:], "next_expected": (ts[-1].date + timedelta(days=step)).isoformat(),
-            "merchant": ts[-1].merchant or key.title(), "category": ts[-1].category, "amount": typical,
-            "previous_amount": round(prev, 2) if prev is not None else None,
-            "price_changed_on": changed_on.isoformat() if changed_on else None,
-            "annual_cost": round(typical * per_year, 2), "charges": len(ts), "last_charged": ts[-1].date.isoformat(),
-            "first_charged": ts[0].date.isoformat(),
-            "active": (latest - ts[-1].date).days <= hi * 1.5 + 5,
-        })
+        # Several plans billed under one description (two accounts with the same service, or a plan that was
+        # upgraded) interleave into an irregular series. Split it by price and check each price on its own.
+        for cluster in _price_clusters(ts):
+            mid = sorted(t.amount for t in cluster)[len(cluster) // 2]
+            found = _recurring_item(f"{key}~{mid:.2f}", cluster, latest)
+            if found:
+                out.append(found)
     return sorted(out, key=lambda r: -r["annual_cost"])
 
 

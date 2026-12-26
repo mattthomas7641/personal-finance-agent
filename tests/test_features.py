@@ -288,8 +288,26 @@ def test_bill_with_a_new_code_every_month_is_grouped_by_merchant():
                                          (dt.date(2026, 9, 11), 30.00, "EXCLOUD 52QQ7P")]):  # one stray top-up
         _add(f"feat-cl{i}", day, amt, raw, "Example Cloud", "Subscriptions")
     item = next(r for r in insights.recurring() if r["key"] == "merchant:EXAMPLE CLOUD")
-    assert item["cadence"] == "monthly" and item["variable"] and item["charges"] == 4
+    assert item["cadence"] == "monthly" and item["charges"] == 3  # the stray top-up is set aside
     subscriptions.decide("merchant:EXAMPLE CLOUD", "cancelled", today=dt.date(2026, 9, 20))
     with session() as s:
         ids = subscriptions.belongs_to_cancelled(s.exec(select(Txn).where(Txn.id.like("feat-cl%"))).all())
     assert len(ids) == 4  # cancelling drops every one of its charges from the averages
+
+
+def test_two_plans_under_one_description_are_detected_separately():
+    """Two accounts with the same service, one of them upgraded: interleaved charges, one description."""
+    days_small = [dt.date(2026, 7, 8) + dt.timedelta(days=30 * i) for i in range(6)]       # $21.60 every month
+    days_big = [dt.date(2026, 9, 14) + dt.timedelta(days=30 * i) for i in range(3)]        # upgraded plan
+    for i, d in enumerate(days_small):
+        _add(f"feat-ex{i}", d, 21.60, "EXAMPLEAI* PLAN", "Example AI", "Subscriptions")
+    for i, (d, amt) in enumerate(zip(days_big, (100.36, 108.00, 100.00))):
+        _add(f"feat-exb{i}", d, amt, "EXAMPLEAI* PLAN", "Example AI", "Subscriptions")
+    found = {r["key"]: r for r in insights.recurring() if r["key"].startswith("EXAMPLEAI PLAN")}
+    assert len(found) == 2
+    small = next(r for r in found.values() if r["amount"] == 21.60)
+    big = next(r for r in found.values() if r["amount"] > 90)
+    assert small["cadence"] == big["cadence"] == "monthly" and big["charges"] == 3
+    with session() as s:
+        txns = s.exec(select(Txn).where(Txn.id.like("feat-ex%"))).all()
+    assert sum(subscriptions._in_group(t, big["key"]) for t in txns) == 3

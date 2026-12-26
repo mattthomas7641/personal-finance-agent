@@ -58,6 +58,10 @@ def _in_group(txn: Txn, key: str) -> bool:
     """Does this charge belong to a detected subscription's key (a descriptor, or "merchant:NAME")?"""
     from app.categorize import normalize
 
+    if "~" in key:  # one price within a description shared by several plans, e.g. "ANTHROPIC CLAUDE SUB~100.36"
+        key, price = key.rsplit("~", 1)
+        if abs(txn.amount - float(price)) > float(price) * 0.15:
+            return False
     if key.startswith("merchant:"):
         return (txn.merchant or "").upper() == key[len("merchant:"):]
     return normalize(txn.raw_name) == key
