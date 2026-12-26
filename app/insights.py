@@ -25,13 +25,19 @@ def _txns(since: date | None = None) -> list[Txn]:
 CADENCES = [("weekly", 5, 9, 52, 3), ("every 2 weeks", 12, 18, 26, 3), ("monthly", 24, 37, 12, 3),
             ("quarterly", 80, 100, 4, 2), ("yearly", 350, 380, 1, 2)]
 NOT_SUBSCRIPTIONS = ("Groceries", "Dining", "Coffee", "Transport")  # regular habits, not bills
+# Amounts that change every time only look like a bill in these categories (cloud, phone, utilities). Elsewhere,
+# say Shopping, a roughly monthly charge of a different amount is just someone who shops about once a month.
+VARIABLE_OK = ("Subscriptions", "Utilities", "Fees & Interest", "Other", "")
 
 
 def cadence_of(gaps: list[int]) -> tuple | None:
-    """The billing cycle that fits the recent gaps between charges, if any does."""
+    """The billing cycle that fits the recent gaps between charges, if any does. One stray charge (a top-up,
+    a one-off purchase from the same merchant) is tolerated: 2 of the last 3 gaps and the median must fit."""
     recent = gaps[-3:]
+    median = sorted(gaps)[len(gaps) // 2]
     for c in CADENCES:
-        if all(c[1] <= g <= c[2] for g in recent):
+        fits = sum(c[1] <= g <= c[2] for g in recent)
+        if fits == len(recent) or (len(recent) == 3 and fits == 2 and c[1] <= median <= c[2]):
             return c
     return None
 
@@ -40,14 +46,21 @@ def recurring(txns: list[Txn] | None = None) -> list[dict]:
     """Charges that repeat on a regular cycle (weekly, every 2 weeks, monthly, quarterly or yearly).
     Fixed prices report price changes; usage-based bills (amounts that vary) report their average."""
     txns = txns if txns is not None else _txns()
+    eligible = [t for t in txns if t.amount > 0 and not t.pending and t.category not in NON_SPEND
+                and t.category not in NOT_SUBSCRIPTIONS and not getattr(t, "tag", "")]
     by_key: dict[str, list[Txn]] = defaultdict(list)
-    for t in txns:
-        if (t.amount > 0 and not t.pending and t.category not in NON_SPEND and t.category not in NOT_SUBSCRIPTIONS
-                and not getattr(t, "tag", "")):
-            by_key[normalize(t.raw_name)].append(t)
+    for t in eligible:
+        by_key[normalize(t.raw_name)].append(t)
+    # Some billers put a new reference code in every description ("CLOUD 7SNZF3 ...", "CLOUD B4NQWZ ..."), so no
+    # two charges share a descriptor. Those leftovers are grouped by merchant name as a second pass.
+    by_merchant: dict[str, list[Txn]] = defaultdict(list)
+    for key, ts in by_key.items():
+        if len(ts) == 1 and ts[0].merchant:
+            by_merchant["merchant:" + ts[0].merchant.upper()].append(ts[0])
+    groups = list(by_key.items()) + [(k, ts) for k, ts in by_merchant.items() if len(ts) > 1]
     out = []
     latest = max((t.date for t in txns), default=date.today())
-    for key, ts in by_key.items():
+    for key, ts in groups:
         ts.sort(key=lambda t: t.date)
         gaps = [(b.date - a.date).days for a, b in zip(ts, ts[1:])]
         cyc = cadence_of(gaps) if gaps else None
@@ -58,6 +71,8 @@ def recurring(txns: list[Txn] | None = None) -> list[dict]:
         cur = amounts[-1]
         recent = amounts[-3:]
         variable = max(recent) > min(recent) * 1.15 + 0.5  # usage-based (cloud, utilities-like)
+        if variable and ts[-1].category not in VARIABLE_OK:
+            continue
         # A price change = a stable old price (2+ charges) followed by a stable new price (2+ charges).
         prev, changed_on = None, None
         if not variable:

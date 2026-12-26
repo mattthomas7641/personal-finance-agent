@@ -54,6 +54,15 @@ def add_manual(name: str, match: str, cadence: str, amount: float | None = None)
     return key
 
 
+def _in_group(txn: Txn, key: str) -> bool:
+    """Does this charge belong to a detected subscription's key (a descriptor, or "merchant:NAME")?"""
+    from app.categorize import normalize
+
+    if key.startswith("merchant:"):
+        return (txn.merchant or "").upper() == key[len("merchant:"):]
+    return normalize(txn.raw_name) == key
+
+
 def _matches(txn: Txn, match: str) -> bool:
     return match in (txn.raw_name or "").upper() or match in (txn.merchant or "").upper()
 
@@ -67,19 +76,17 @@ def _charges(match: str) -> list[Txn]:
 def belongs_to_cancelled(txns: list[Txn]) -> set[str]:
     """IDs of charges from subscriptions you've cancelled, dated on or before the cancellation.
     Planning averages leave these out: that money won't be spent again."""
-    from app.categorize import normalize
 
     dec = [d for d in decisions().values() if d.status == "cancelled"]
     if not dec:
         return set()
-    by_key = {d.key: d for d in dec if not d.manual}
+    detected = [d for d in dec if not d.manual]
     manual = [d for d in dec if d.manual]
     out = set()
     for t in txns:
         if t.amount <= 0:
             continue
-        d = by_key.get(normalize(t.raw_name))
-        if d and t.date <= d.decided_on:
+        if any(t.date <= d.decided_on and _in_group(t, d.key) for d in detected):
             out.add(t.id)
             continue
         for m in manual:
@@ -100,11 +107,10 @@ def off_ledger_monthly() -> float:
 
 
 def _charged_after(key: str, day: date, match: str = "") -> list[Txn]:
-    from app.categorize import normalize
 
     with session() as s:
         rows = s.exec(select(Txn).where(Txn.date > day, Txn.amount > 0)).all()
-    return [t for t in rows if (_matches(t, match) if match else normalize(t.raw_name) == key)]
+    return [t for t in rows if (_matches(t, match) if match else _in_group(t, key))]
 
 
 def _manual_item(d: SubscriptionDecision, today: date) -> dict:

@@ -273,3 +273,23 @@ def test_subscription_on_an_unconnected_card_counts_toward_spending():
     assert after["avg_spending"] == pytest.approx(before + 40) and after["off_ledger"] == 40
     subscriptions.decide("manual:AMAZON WEB SERVICES", "cancelled", today=today)
     assert planning.cash_flow(today)["off_ledger"] == 0
+
+
+def test_monthly_shopping_at_varying_amounts_is_not_a_subscription():
+    for i, (day, amt) in enumerate([(dt.date(2026, 7, 18), 109.02), (dt.date(2026, 8, 12), 26.73), (dt.date(2026, 9, 11), 34.32)]):
+        _add(f"feat-shop{i}", day, amt, "EXAMPLE SHOP", "Example Shop", "Shopping")
+    assert "EXAMPLE SHOP" not in {r["key"] for r in insights.recurring()}
+
+
+def test_bill_with_a_new_code_every_month_is_grouped_by_merchant():
+    for i, (day, amt, raw) in enumerate([(dt.date(2026, 7, 1), 18.18, "EXCLOUD 7SNZF3 HELPPAY"),
+                                         (dt.date(2026, 8, 1), 19.38, "EXCLOUD B4NQWZ HELPPAY"),
+                                         (dt.date(2026, 9, 1), 18.79, "EXCLOUD GLV55B HELPPAY"),
+                                         (dt.date(2026, 9, 11), 30.00, "EXCLOUD 52QQ7P")]):  # one stray top-up
+        _add(f"feat-cl{i}", day, amt, raw, "Example Cloud", "Subscriptions")
+    item = next(r for r in insights.recurring() if r["key"] == "merchant:EXAMPLE CLOUD")
+    assert item["cadence"] == "monthly" and item["variable"] and item["charges"] == 4
+    subscriptions.decide("merchant:EXAMPLE CLOUD", "cancelled", today=dt.date(2026, 9, 20))
+    with session() as s:
+        ids = subscriptions.belongs_to_cancelled(s.exec(select(Txn).where(Txn.id.like("feat-cl%"))).all())
+    assert len(ids) == 4  # cancelling drops every one of its charges from the averages
