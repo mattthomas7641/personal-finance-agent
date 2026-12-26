@@ -27,7 +27,7 @@ MarkupSafe==3.0.4
 more-itertools==11.2.0
 nulltype==2.3.1
 numpy==2.4.6
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.2
 packaging==26.3
 plaid-python==45.0.0
 playwright==1.64.0
