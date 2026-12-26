@@ -134,7 +134,9 @@ async def security_headers(request: Request, call_next):
     if resp.headers.get("content-type", "").startswith("text/html"):
         resp.headers["Content-Security-Policy"] = csp(request.state.csp_nonce)
     resp.headers["X-Content-Type-Options"] = "nosniff"
-    resp.headers["Referrer-Policy"] = "no-referrer"
+    # same-origin, not no-referrer: under no-referrer browsers send "Origin: null" on our own form posts,
+    # which bad_origin() rightly refuses. same-origin still sends nothing to other sites.
+    resp.headers["Referrer-Policy"] = "same-origin"
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=()"
     return resp

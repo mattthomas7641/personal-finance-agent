@@ -350,3 +350,9 @@ def test_templates_have_no_inline_event_handlers():
     from pathlib import Path
     for f in Path("app/web/templates").glob("*.html"):
         assert not re.search(r"\son(click|change|submit|input|load)=", f.read_text()), f.name
+
+
+def test_referrer_policy_keeps_our_own_form_posts_working():
+    """Under 'no-referrer' browsers send Origin: null on same-site form posts, so every form would be refused."""
+    with TestClient(main.app, client=MAC) as c:
+        assert c.get("/runs").headers["referrer-policy"] == "same-origin"
